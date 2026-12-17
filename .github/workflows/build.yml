@@ -191,18 +191,22 @@ jobs:
           grep -E 'CONFIG_KSU_SUSFS_' out/.config | sort
           grep -E '^# CONFIG_KPM is not set' out/.config && exit 1 || true
 
-      - name: Assemble unsigned boot (optional, needs input/boot.img)
+      - name: Assemble unsigned boot
         run: |
           set -euxo pipefail
           if [ -f input/boot.img ]; then
-            python3 "$GITHUB_WORKSPACE/scripts/make_unsigned_boot.py" \
-              input/boot.img \
-              kernel_workspace/common/out/arch/arm64/boot/Image \
-              kernel_workspace/boot-unsigned.img
+            BOOT_SKELETON=input/boot.img
+            echo "Using full stock boot.img from input/boot.img"
           else
-            echo "input/boot.img not found: skipping boot assembly; only Image will be uploaded."
-            echo "Add your exact-firmware stock boot.img at input/boot.img and re-run."
+            BOOT_SKELETON=input/boot-header-6.6.139.bin
+            echo "WARNING: input/boot.img not found; falling back to the 6.6.139 header-only skeleton."
+            echo "This boot is not checked against your 2.5.10.038 stock boot.img."
           fi
+          python3 "$GITHUB_WORKSPACE/scripts/make_unsigned_boot.py" \
+            "$BOOT_SKELETON" \
+            kernel_workspace/common/out/arch/arm64/boot/Image \
+            kernel_workspace/boot-unsigned.img
+          sha256sum kernel_workspace/boot-unsigned.img
 
       - name: Upload Image and build outputs
         uses: actions/upload-artifact@v4
@@ -212,13 +216,13 @@ jobs:
             kernel_workspace/common/out/arch/arm64/boot/Image
             kernel_workspace/common/out/.config
             kernel_workspace/boot-unsigned.img
+          include-hidden-files: true
           if-no-files-found: warn
 
       - name: Upload boot only if present
-        if: ${{ hashFiles('input/boot.img') != '' }}
+        if: ${{ hashFiles('kernel_workspace/boot-unsigned.img') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: TB322FC-6.6.139-SukiSU-Nova-unsigned-boot
           path: kernel_workspace/boot-unsigned.img
           if-no-files-found: error
-

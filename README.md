@@ -21,16 +21,19 @@ SukiSU-Nova、SUSFS、NoMount 的源码都已放在 `vendor/`，Actions 不需�
 ## 怎么用
 
 1. 在 GitHub 新建一个空仓库，把本目录（含 `.github/workflows/build.yml`）上传进去。
-2. （要 boot 就放）把 **你当前 2.5.10.038 固件的完整原厂 `boot.img`** 放到 `input/boot.img`。
-   不放也能编，但只产出裸 `Image`，不会拼未签名 boot。
+2. （推荐）把 **你当前 2.5.10.038 固件的完整原厂 `boot.img`** 放到 `input/boot.img`。
+   不放也行：workflow 会退回使用内置的 `input/boot-header-6.6.139.bin`（4096 字节 v4 header）
+   来拼未签名 boot。这个兜底 header 是从 6.6.139 的 boot 里取的，未与你的 2.5.10.038 原厂 boot 逐字段核对过；
+   有条件还是放自己的原厂 `boot.img`。
 3. 进仓库 **Actions → Build TB322FC 6.6.139 SukiSU-Nova → Run workflow**。
 4. 等完成，下载 Artifacts：
-   - `TB322FC-6.6.139-SukiSU-Nova-Image`：`Image`、`.config`（和 `boot-unsigned.img`，有的话）
-   - `TB322FC-6.6.139-SukiSU-Nova-unsigned-boot`：未签名 `boot-unsigned.img`（需 `input/boot.img`）
+   - `TB322FC-6.6.139-SukiSU-Nova-Image`：`Image`、`.config`、`boot-unsigned.img`
+   - `TB322FC-6.6.139-SukiSU-Nova-unsigned-boot`：单独的未签名 `boot-unsigned.img`
 
 ## 行为说明
 
-- `boot-unsigned.img` 是 **raw boot 镜像**，用原厂 boot 的 4096 字节 header + 新 Image 组成，
+- `boot-unsigned.img` 是 **raw boot 镜像**，用 `input/boot.img` 的 4096 字节 header + 新 Image 组成
+  （没放 `input/boot.img` 时改用内置的 `input/boot-header-6.6.139.bin`），
   **没有 AVB footer**。脚本要求原镜像 `ramdisk_size == 0`（TB322FC 的 GKI boot 符合，ramdisk 在 init_boot）。
 - workflow **不签名**。签名请在本地做。仓库带了参考签名脚本与 AOSP testkey：
 
