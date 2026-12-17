@@ -1,0 +1,224 @@
+name: Build TB322FC 6.6.139 SukiSU-Nova
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  KERNEL_TIME: "Wed Aug  5 22:41:46 UTC 2026"
+  KERNEL_SUFFIX: "-android15-8-g5d4cdf2ffe45-ab16023396-4k"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 4G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates ccache cpio curl \
+            dwarves flex git jq libelf-dev libncurses-dev libssl-dev \
+            python-is-python3 python3 unzip zip zstd \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-tb322fc-6.6.139-${{ github.run_id }}
+          restore-keys: |
+            ccache-tb322fc-6.6.139-
+
+      - name: Fetch 6.6.139 source and LLVM 18 toolchain
+        run: |
+          set -euxo pipefail
+          mkdir -p kernel_workspace
+          cd kernel_workspace
+
+          # qingjiu1337's pre-packaged android15-6.6.139 source; falls back to AOSP.
+          if ! curl -fL --retry 5 --retry-delay 5 -o common.tar.gz \
+              "https://github.com/qingjiu1337/Build_Lenovo_sm8750-y700-4/releases/download/common/2026-11.tar.gz"; then
+            rm -f common.tar.gz
+            curl -fL --retry 5 --retry-delay 5 -o common.tar.gz \
+              "https://android.googlesource.com/kernel/common/+archive/refs/tags/android15-6.6.139_r00.tar.gz"
+          fi
+          mkdir -p common
+          tar -xzf common.tar.gz -C common
+          rm -f common.tar.gz
+          test -f common/Makefile
+
+          curl -fL --retry 5 --retry-delay 5 -o clang.zip \
+            "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/clang-r510928.zip"
+          mkdir -p clang18
+          unzip -q clang.zip -d clang18
+          rm -f clang.zip
+          test -x clang18/bin/clang
+
+          curl -fL --retry 5 --retry-delay 5 -o build-tools.zip \
+            "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/build-tools.zip"
+          unzip -q build-tools.zip
+          rm -f build-tools.zip
+
+          rm -f common/android/abi_gki_protected_exports_* || true
+          sed -i 's/ -dirty//g' common/scripts/setlocalversion
+          sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' common/scripts/setlocalversion
+
+      - name: Integrate SukiSU-Nova builtin-new
+        run: |
+          set -euxo pipefail
+          cd kernel_workspace
+          cp -a "$GITHUB_WORKSPACE/vendor/sukisu-nova/kernel" KernelSU-kernel
+          mkdir -p KernelSU
+          mv KernelSU-kernel KernelSU/kernel
+          test -f KernelSU/kernel/Kconfig
+
+          ln -sfn "$(realpath --relative-to=common/drivers KernelSU/kernel)" common/drivers/kernelsu
+          grep -q 'CONFIG_KSU.*kernelsu/' common/drivers/Makefile || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> common/drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' common/drivers/Kconfig || \
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+          grep -c 'drivers/kernelsu/Kconfig' common/drivers/Kconfig
+
+      - name: Apply CVE-2026-43499 fix
+        run: |
+          set -euxo pipefail
+          cd kernel_workspace/common
+          patch -p1 --forward --dry-run < "$GITHUB_WORKSPACE/patches/CVE-2026-43499.patch"
+          patch -p1 --forward < "$GITHUB_WORKSPACE/patches/CVE-2026-43499.patch"
+
+      - name: Apply SUSFS (gki-android15-6.6)
+        run: |
+          set -euxo pipefail
+          cd kernel_workspace/common
+          cp "$GITHUB_WORKSPACE/vendor/susfs/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch" /tmp/susfs.patch
+          cp "$GITHUB_WORKSPACE/vendor/susfs/kernel_patches/fs/susfs.c" fs/susfs.c
+          cp "$GITHUB_WORKSPACE/vendor/susfs/kernel_patches/include/linux/susfs.h" include/linux/susfs.h
+          cp "$GITHUB_WORKSPACE/vendor/susfs/kernel_patches/include/linux/susfs_def.h" include/linux/susfs_def.h
+
+          if ! patch -p1 --forward --dry-run < /tmp/susfs.patch; then
+            python3 "$GITHUB_WORKSPACE/scripts/adapt_susfs_patch.py" /tmp/susfs.patch "$PWD"
+            patch -p1 --forward --dry-run < /tmp/susfs.patch
+          fi
+          patch -p1 --forward < /tmp/susfs.patch
+
+      - name: Integrate NoMount v2.3.1
+        run: |
+          set -euxo pipefail
+          cd kernel_workspace/common
+          mkdir -p fs/nomount
+          cp "$GITHUB_WORKSPACE"/vendor/nomount/kernel/src/nomount.c \
+             "$GITHUB_WORKSPACE"/vendor/nomount/kernel/src/nomount.h \
+             "$GITHUB_WORKSPACE"/vendor/nomount/kernel/src/Kconfig \
+             "$GITHUB_WORKSPACE"/vendor/nomount/kernel/src/Makefile fs/nomount/
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig || \
+            printf '\nsource "fs/nomount/Kconfig"\n' >> fs/Kconfig
+          grep -q 'nomount' fs/Makefile || \
+            printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+
+      - name: Configure the kernel
+        run: |
+          set -euxo pipefail
+          cd kernel_workspace
+          DEFCONFIG=common/arch/arm64/configs/gki_defconfig
+
+          cat >> "$DEFCONFIG" << 'EOF'
+          CONFIG_KSU=y
+          CONFIG_KPM=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_INLINE_HOOK=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          CONFIG_NOMOUNT=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          EOF
+
+          ESCAPED_SUFFIX=$(printf '%s\n' "$KERNEL_SUFFIX" | sed 's:[\/&]:\\&:g')
+          sudo sed -i "s/-4k/$ESCAPED_SUFFIX/g" "$DEFCONFIG"
+          sed -i 's/${scm_version}//' common/scripts/setlocalversion
+          sudo sed -i 's/check_defconfig//' common/build.config.gki
+
+      - name: Build kernel Image
+        run: |
+          set -euxo pipefail
+          WORKDIR="$PWD"
+          export PATH="$WORKDIR/kernel_workspace/clang18/bin:$WORKDIR/kernel_workspace/build-tools/bin:$PATH"
+          export CCACHE_DIR="$WORKDIR/.ccache"
+          export CCACHE_MAXSIZE=4G
+          export KBUILD_BUILD_TIMESTAMP="$KERNEL_TIME"
+          export KBUILD_BUILD_VERSION=1
+
+          cd kernel_workspace/common
+          # ubuntu-latest's new host glibc makes some host tools fail under -Werror.
+          grep -rl -- '-Werror' tools/ | xargs -r sed -i 's/-Werror//g' || true
+
+          make -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="ccache clang" LD=ld.lld HOSTLD=ld.lld O=out \
+            KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig
+          make -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="ccache clang" LD=ld.lld HOSTLD=ld.lld O=out \
+            KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Verify built Image
+        run: |
+          set -euxo pipefail
+          cd kernel_workspace/common
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 'Linux version'
+          grep -E '^CONFIG_(KSU|KPM|KSU_SUSFS|NOMOUNT|KALLSYMS_ALL)=' out/.config | sort
+          grep -E 'CONFIG_KSU_SUSFS_' out/.config | sort
+          grep -E '^# CONFIG_KPM is not set' out/.config && exit 1 || true
+
+      - name: Assemble unsigned boot (optional, needs input/boot.img)
+        run: |
+          set -euxo pipefail
+          if [ -f input/boot.img ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/make_unsigned_boot.py" \
+              input/boot.img \
+              kernel_workspace/common/out/arch/arm64/boot/Image \
+              kernel_workspace/boot-unsigned.img
+          else
+            echo "input/boot.img not found: skipping boot assembly; only Image will be uploaded."
+            echo "Add your exact-firmware stock boot.img at input/boot.img and re-run."
+          fi
+
+      - name: Upload Image and build outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: TB322FC-6.6.139-SukiSU-Nova-Image
+          path: |
+            kernel_workspace/common/out/arch/arm64/boot/Image
+            kernel_workspace/common/out/.config
+            kernel_workspace/boot-unsigned.img
+          if-no-files-found: warn
+
+      - name: Upload boot only if present
+        if: ${{ hashFiles('input/boot.img') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: TB322FC-6.6.139-SukiSU-Nova-unsigned-boot
+          path: kernel_workspace/boot-unsigned.img
+          if-no-files-found: error
+
